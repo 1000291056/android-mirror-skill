@@ -1,0 +1,539 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>Android 实时投屏</title>
+<style>
+  :root{
+    --bg:#f5f6f8; --panel:#ffffff; --line:#e3e6ea; --text:#1f2329;
+    --muted:#8a9099; --accent:#0a66ff; --ok:#00a870; --warn:#e37318;
+  }
+  *{box-sizing:border-box; -webkit-user-select:none; user-select:none;}
+  html,body{height:100%;margin:0;background:var(--bg);color:var(--text);
+    font:13px/1.5 -apple-system,"PingFang SC","Helvetica Neue",Arial,sans-serif;}
+  #app{display:flex;flex-direction:column;height:100%;}
+
+  header{display:flex;align-items:center;gap:10px;padding:8px 14px;
+    background:var(--panel);border-bottom:1px solid var(--line);flex:0 0 auto;}
+  .dot{width:7px;height:7px;border-radius:50%;background:var(--muted);flex:0 0 auto;}
+  .dot.live{background:var(--ok);box-shadow:0 0 0 3px rgba(0,168,112,.15);}
+  .dot.err{background:#d93026;}
+  .title{font-weight:600;letter-spacing:.2px;}
+  .meta{color:var(--muted);font-size:12px;}
+  .spacer{flex:1;}
+  button{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);
+    border-radius:7px;padding:5px 11px;cursor:pointer;transition:.15s;}
+  button:hover{border-color:#c7ccd4;background:#fafbfc;}
+  button:active{transform:translateY(1px);}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff;}
+  button.primary:hover{background:#0a5ae0;}
+
+  main{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;
+    padding:14px;gap:14px;position:relative;}
+  .stage{position:relative;display:flex;align-items:center;justify-content:center;
+    height:100%;width:100%;max-width:100%;}
+  canvas, #mjpeg{display:block;max-height:100%;max-width:100%;height:auto;width:auto;
+    border-radius:12px;background:#111;box-shadow:0 6px 28px rgba(15,23,42,.16);
+    cursor:crosshair;}
+  /* 快照层压在 canvas 上，不隐藏 canvas：否则点击区域跟着没了 */
+  #mjpeg{display:none;position:absolute;inset:0;margin:auto;pointer-events:none;z-index:2;}
+  .hint{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+    flex-direction:column;gap:8px;color:var(--muted);pointer-events:none;text-align:center;}
+  .hint b{color:var(--text);font-weight:600;}
+  #offline{position:absolute;inset:0;display:none;align-items:center;justify-content:center;
+    flex-direction:column;gap:6px;text-align:center;padding:24px;
+    background:rgba(245,246,248,.94);border-radius:12px;color:var(--muted);}
+  #offline b{color:#d93026;font-weight:600;font-size:14px;}
+  footer{flex:0 0 auto;display:flex;gap:8px;align-items:center;padding:9px 14px;
+    background:var(--panel);border-top:1px solid var(--line);}
+  input[type=text]{flex:1;min-width:0;font:inherit;padding:6px 10px;color:var(--text);
+    border:1px solid var(--line);border-radius:7px;outline:none;background:#fff;}
+  input[type=text]:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(10,102,255,.1);}
+  /* 隐藏的输入框：只为接收 IME 组字，不能 display:none，否则聚焦不了也收不到中文 */
+  #kbx{position:absolute;left:50%;top:50%;width:1px;height:1px;opacity:0;border:0;padding:0;
+    pointer-events:none;}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <span class="dot" id="dot"></span>
+    <span class="title" id="model">连接中…</span>
+    <span class="meta" id="info"></span>
+    <span class="meta" id="kbst"></span>
+    <span class="spacer"></span>
+    <button id="btnBack" title="返回键">←</button>
+    <button id="btnHome" title="Home 键">⌂</button>
+    <button id="btnRotate" title="旋转设备屏幕">⟳</button>
+  </header>
+
+  <main>
+    <div class="stage">
+      <canvas id="cv"></canvas>
+      <img id="mjpeg" alt="screen" />
+      <div id="offline"><b>设备已断开</b><span id="offlineMsg">请检查 USB 连接 / adb 调试授权，恢复后自动重连</span></div>
+      <input id="kbx" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" />
+      <div class="hint" id="hint"><b>正在启动投屏…</b><span>首次连接约需 1–2 秒</span></div>
+    </div>
+  </main>
+
+  <footer>
+    <input type="text" id="txt" placeholder="直接敲键盘即可输入到手机；这里适合粘贴长文本" />
+    <button id="btnSend" class="primary">发送</button>
+  </footer>
+</div>
+
+<script>
+(() => {
+  const dot = document.getElementById('dot');
+  const modelEl = document.getElementById('model');
+  const infoEl = document.getElementById('info');
+  const kbstEl = document.getElementById('kbst');
+  const hint = document.getElementById('hint');
+  const cv = document.getElementById('cv');
+  const ctx = cv.getContext('2d', { alpha: false });
+  const mjpeg = document.getElementById('mjpeg');
+  const txt = document.getElementById('txt');
+  const kbx = document.getElementById('kbx');
+
+  let meta = { width: 1080, height: 2376 };
+  let video = { w: 0, h: 0 };          // 编码尺寸，坐标映射得用它
+  let ws = null, decoder = null, mode = 'h264';
+  let lastPacketAt = Date.now();
+  let frameCount = 0, fps = 0, lastFpsAt = performance.now(), ready = false;
+  let ts = 0;
+  let sps = null, pps = null, needKey = true;   // 没拿到关键帧前的增量帧都丢掉
+
+  /* ---------- annex-b ---------- */
+  function splitNals(data) {
+    const out = [];
+    let i = 0, start = -1, scLen = 0;
+    while (i + 3 <= data.length) {
+      if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1) {
+        if (start >= 0) out.push(data.subarray(start + scLen, i));
+        start = i; scLen = 3; i += 3;
+      } else if (data[i + 3] !== undefined && data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 0 && data[i + 3] === 1) {
+        if (start >= 0) out.push(data.subarray(start + scLen, i));
+        start = i; scLen = 4; i += 4;
+      } else i++;
+    }
+    // 最后一段后面没有起始码，也得算一个 NAL。漏了帧尾会被截掉，
+    // 解码器就一直等剩下的数据，静默不出帧
+    if (start >= 0) out.push(data.subarray(start + scLen));
+    return out;
+  }
+
+  // 组 AVCDecoderConfigurationRecord（SPS/PPS → description）
+  function buildDescription() {
+    if (!sps || !pps) return null;
+    const b = new Uint8Array(11 + sps.length + pps.length);
+    let o = 0;
+    b[o++] = 1; b[o++] = sps[1]; b[o++] = sps[2]; b[o++] = sps[3];
+    b[o++] = 0xff; b[o++] = 0xe1;
+    b[o++] = (sps.length >> 8) & 0xff; b[o++] = sps.length & 0xff;
+    b.set(sps, o); o += sps.length;
+    b[o++] = 1;
+    b[o++] = (pps.length >> 8) & 0xff; b[o++] = pps.length & 0xff;
+    b.set(pps, o);
+    return b;
+  }
+
+  // Annex-B 转 AVCC（4 字节长度前缀），WebCodecs 的 avc 要这个格式
+  function toAvcc(payload) {
+    const nals = splitNals(payload);
+    let total = 0;
+    for (const n of nals) if (n.length) total += 4 + n.length;
+    const out = new Uint8Array(total);
+    const dv = new DataView(out.buffer);
+    let o = 0;
+    for (const n of nals) {
+      if (!n.length) continue;
+      dv.setUint32(o, n.length); o += 4;
+      out.set(n, o); o += n.length;
+    }
+    return out;
+  }
+
+  function makeDecoder() {
+    if (typeof VideoDecoder === 'undefined') { switchToMjpeg(); return false; }
+    try { if (decoder && decoder.state !== 'closed') decoder.close(); } catch (_) {}
+    decoder = new VideoDecoder({
+      output: (frame) => { draw(frame); frame.close(); tick(); },
+      error: () => {
+        // 参考帧断了：重建解码器等下一个关键帧，不降级到 mjpeg
+        needKey = true;
+        try { decoder && decoder.close(); } catch (_) {}
+        decoder = null;
+        makeDecoder();
+      }
+    });
+    return true;
+  }
+
+  function configure() {
+    if (!sps || !decoder) return false;
+    // SPS: [0]=0x67 [1]=profile_idc [2]=constraints [3]=level_idc
+    // 编码器给的 level_idc 很保守（这里只有 1.0），实际 326x720 早超了，
+    // 照它声明解码器会静默不出帧。统一写 level 4.0，profile 还是跟 SPS 走。
+    const desc = buildDescription();
+    const profile = sps[1], cons = sps[2];
+    const hex = (n) => n.toString(16).padStart(2, '0');
+    const codecs = [
+      `avc1.${hex(profile)}${hex(cons)}${hex(sps[3] || 0x28)}`,
+      `avc1.${hex(profile)}0028`,
+      'avc1.640028', 'avc1.4D4028', 'avc1.42E028'
+    ];
+    for (const codec of codecs) {
+      try {
+        const cfg = { codec, optimizeForLatency: true };
+        if (desc) cfg.description = desc;
+        decoder.configure(cfg);
+        return true;
+      } catch (_) { /* 试下一个 codec 字符串 */ }
+    }
+    return false;
+  }
+
+  /* ---------- 解码：服务端已经切好 access unit ---------- */
+  // flags: bit0 = 关键帧, bit1 = 配置（SPS/PPS）
+  function onPacket(flags, payload) {
+    if (mode !== 'h264') return;
+
+    if (flags & 2) {
+      for (const nal of splitNals(payload)) {
+        if (!nal.length) continue;
+        const t = nal[0] & 0x1f;
+        if (t === 7) sps = nal;
+        else if (t === 8) pps = nal;
+      }
+      if (!decoder || decoder.state === 'closed') makeDecoder();
+      if (decoder && decoder.state !== 'configured') configure();
+      return;
+    }
+
+    const isKey = (flags & 1) !== 0;
+    if (needKey && !isKey) return;
+    if (isKey) needKey = false;
+    if (!decoder || decoder.state !== 'configured') {
+      if (!sps) return;
+      if (!configure()) return;
+    }
+
+    const data = toAvcc(payload);
+
+    try {
+      decoder.decode(new EncodedVideoChunk({
+        type: isKey ? 'key' : 'delta',
+        timestamp: ts,
+        data
+      }));
+      ts += 16666;
+    } catch (_) {}
+  }
+
+  /* ---------- render ---------- */
+  function draw(frame) {
+    const w = frame.displayWidth, h = frame.displayHeight;
+    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+    ctx.drawImage(frame, 0, 0);
+    if (!ready) { ready = true; hint.style.display = 'none'; }
+    if (mjpeg.style.display === 'block') mjpeg.style.display = 'none';   // 出真帧就撤掉快照层
+    dot.className = 'dot live';
+  }
+
+  function tick() {
+    frameCount++;
+    const now = performance.now();
+    if (now - lastFpsAt >= 1000) {
+      fps = Math.round(frameCount * 1000 / (now - lastFpsAt));
+      frameCount = 0; lastFpsAt = now;
+      infoEl.textContent = `${video.w}×${video.h} · ${fps} fps`;
+    }
+  }
+
+  /* ---------- mjpeg 兜底 ---------- */
+  let mjRunning = false;
+  function switchToMjpeg() {
+    if (mode === 'mjpeg') return;
+    mode = 'mjpeg';
+    mjpeg.style.display = 'block';
+    dot.className = 'dot';
+    infoEl.textContent = `${meta.width}×${meta.height} · 兼容模式`;
+    if (mjRunning) return;
+    mjRunning = true;
+    const loop = () => {
+      if (mode !== 'mjpeg') { mjRunning = false; return; }
+      const img = new Image();
+      img.onload = () => {
+        mjpeg.src = img.src;
+        if (!ready) { ready = true; hint.style.display = 'none'; dot.className = 'dot live'; }
+        setTimeout(loop, 120);
+      };
+      img.onerror = () => setTimeout(loop, 500);
+      img.src = '/frame.jpg?t=' + Date.now();
+    };
+    loop();
+  }
+
+  /* ---------- websocket ---------- */
+  function connect() {
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    ws = new WebSocket(`${proto}://${location.host}/ws`);
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => {
+      dot.className = 'dot live';
+      makeDecoder();
+    };
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === 'string') {
+        try {
+          const m = JSON.parse(ev.data);
+          if (m.type === 'meta') {
+            meta = m;
+            modelEl.textContent = m.model || 'Android 设备';
+            if (!video.w) infoEl.textContent = `${m.width}×${m.height} · ${m.density}dpi`;
+          } else if (m.type === 'video') {
+            const changed = video.w && (video.w !== m.w || video.h !== m.h);
+            video = m;
+            if (cv.width !== m.w || cv.height !== m.h) { cv.width = m.w; cv.height = m.h; }  // 没出帧也要有正确点击区域
+            if (changed) {                   // 设备旋转：重建解码器，按新尺寸配置
+              try { if (decoder && decoder.state !== 'closed') decoder.close(); } catch (_) {}
+              decoder = null; sps = null; pps = null; ready = false; needKey = true;
+              makeDecoder();
+            }
+            infoEl.textContent = `${m.w}×${m.h} · ${fps} fps`;
+          }
+        } catch (_) {}
+        return;
+      }
+      const buf = new Uint8Array(ev.data);
+      if (!buf.length) return;
+      lastPacketAt = Date.now();
+      onPacket(buf[0], buf.subarray(1));
+    };
+    ws.onclose = () => {
+      dot.className = 'dot err';
+      setTimeout(connect, 1200);
+    };
+  }
+
+  /* ---------- 反控 ---------- */
+  function send(obj) {
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+  }
+  function toVideo(clientX, clientY) {
+    const r = cv.getBoundingClientRect();
+    const x = (clientX - r.left) / r.width;
+    const y = (clientY - r.top) / r.height;
+    return { x: Math.round(x * video.w), y: Math.round(y * video.h) };
+  }
+
+  let down = null;
+  cv.addEventListener('pointerdown', (e) => {
+    down = { x: e.clientX, y: e.clientY, t: Date.now(), moved: 0 };
+    cv.setPointerCapture(e.pointerId);
+  });
+  cv.addEventListener('pointermove', (e) => {
+    if (!down) return;
+    down.moved = Math.max(down.moved, Math.hypot(e.clientX - down.x, e.clientY - down.y));
+  });
+  cv.addEventListener('pointerup', (e) => {
+    if (!down) return;
+    const dt = Date.now() - down.t;
+    const a = toVideo(down.x, down.y), b = toVideo(e.clientX, e.clientY);
+    if (down.moved > 12 && dt > 60) {
+      send({ t: 'swipe', x1: a.x, y1: a.y, x2: b.x, y2: b.y, dur: Math.min(1600, Math.max(100, dt)) });
+    } else {
+      send({ t: 'tap', x: b.x, y: b.y });
+    }
+    down = null;
+  });
+  cv.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const p = toVideo(e.clientX, e.clientY);
+    const v = -(e.deltaY) / 120;               // 滚轮向下 = 内容向上滑
+    send({ t: 'scroll', x: p.x, y: p.y, v });
+  }, { passive: false });
+
+  /* ---------- 工具栏 ---------- */
+  document.getElementById('btnBack').onclick = () => send({ t: 'back' });
+  document.getElementById('btnHome').onclick = () => send({ t: 'home' });
+  document.getElementById('btnRotate').onclick = () => send({ t: 'rotate' });
+
+  function sendText() {
+    const v = txt.value;
+    if (!v) return;
+    send({ t: 'text', text: v });
+    txt.value = '';
+  }
+  document.getElementById('btnSend').onclick = sendText;
+  txt.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); sendText(); }
+  });
+
+  /* ---------- 键盘直通 ---------- */
+  // 特殊键走 keycode，可打印字符走 INJECT_TEXT（中文只能走这条）
+  const KEYMAP = {
+    Enter: 66, Backspace: 67, Tab: 61, Escape: 111, Delete: 112,
+    ArrowUp: 19, ArrowDown: 20, ArrowLeft: 21, ArrowRight: 22,
+    Home: 3, End: 123, PageUp: 92, PageDown: 93
+  };
+  const CTRL_MAP = { a: 29, c: 31, v: 50, x: 52, z: 54 };   // A/C/V/X/Z
+
+  function isEditable(el) {
+    return !!el && (el === txt || /^(INPUT|TEXTAREA)$/.test(el.tagName) || el.isContentEditable);
+  }
+
+  function onKey(e) {
+    if (e.target === kbx) return;              // kbx 里的输入交给 input / composition 事件
+    if (isEditable(e.target)) return;          // 不干扰底部输入框
+    if (e.isComposing || e.keyCode === 229) return;
+
+    if (e.ctrlKey || e.metaKey) {
+      const code = CTRL_MAP[e.key.toLowerCase()];
+      if (code) {
+        e.preventDefault();
+        send({ t: 'key', code, meta: e.metaKey ? 0x10000 : 0x1000 });   // META / CTRL
+      }
+      return;
+    }
+    if (e.altKey) return;
+
+    const code = KEYMAP[e.key];
+    if (code) {
+      e.preventDefault();
+      send({ t: 'key', code, meta: 0 });
+      return;
+    }
+    // 组合区外的单个可见字符。走 kbx 的 input 出口，顺便把焦点挪过去，
+    // 让下一键直接进输入法组字，不再把拼音当字母发出去
+    if (e.key.length === 1) {
+      e.preventDefault();
+      try { kbx.focus({ preventScroll: true }); } catch (_) { kbx.focus(); }
+      send({ t: 'text', text: e.key });
+    }
+  }
+  document.addEventListener('keydown', onKey);
+
+  // 键盘焦点尽量常驻在 kbx 上。中文输入法只有落在可编辑元素里才会组字，
+  // 否则拼音字母会被当成普通按键一个个发到手机（镜像里看到的就是拼音）
+  function keepKb() {
+    if (isEditable(document.activeElement)) return;
+    try { kbx.focus({ preventScroll: true }); } catch (_) { kbx.focus(); }
+  }
+  function kbState() {
+    kbx === document.activeElement
+      ? (kbstEl.textContent = '键盘已接入', kbstEl.style.color = 'var(--ok)')
+      : (kbstEl.textContent = '点画面接管键盘', kbstEl.style.color = '');
+  }
+  kbx.addEventListener('focus', kbState);
+  kbx.addEventListener('blur', () => setTimeout(kbState, 0));
+  document.addEventListener('pointerdown', (e) => {
+    if (isEditable(e.target)) return;
+    setTimeout(keepKb, 0);
+  }, true);
+  window.addEventListener('focus', keepKb);
+  keepKb();
+  kbState();
+
+  // 组字期间绝不能碰 kbx.value：一清空 Chrome 就把组字取消，拼音被当成
+  // 普通字符提交出去（镜像里就会出现一串字母）
+  let lastComp = 0, compSent = '';
+  kbx.addEventListener('compositionend', (e) => {
+    lastComp = Date.now();
+    compSent = e.data || '';
+    if (compSent) {
+      kbx.value = '';
+      send({ t: 'text', text: compSent });
+    }
+    // e.data 为空就交给紧接着的 input 事件，别在这里清值
+  });
+  kbx.addEventListener('input', (e) => {
+    if (e.isComposing) return;
+    if (compSent && Date.now() - lastComp < 200) {   // 上屏后补的那次，已经发过了
+      kbx.value = '';
+      compSent = '';
+      return;
+    }
+    const v = kbx.value;
+    kbx.value = '';
+    if (v) send({ t: 'text', text: v });             // 粘贴、自动填充
+  });
+  kbx.addEventListener('blur', () => { kbx.value = ''; });
+  kbx.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;   // 候选词阶段的按键属于输入法
+    if (e.ctrlKey || e.metaKey) {
+      const k = e.key.toLowerCase();
+      // V 留给浏览器，粘贴进 kbx 后由 input 事件送到手机
+      if (k !== 'v' && CTRL_MAP[k]) {
+        e.preventDefault();
+        send({ t: 'key', code: CTRL_MAP[k], meta: e.metaKey ? 0x10000 : 0x1000 });
+      }
+      return;
+    }
+    const code = KEYMAP[e.key];
+    if (code) {
+      e.preventDefault();
+      send({ t: 'key', code, meta: 0 });
+      return;
+    }
+    // 可打印字符在 keydown 就发走并阻止插入，kbx 里始终是空的，
+    // 也就不会在组字中途被我们清掉
+    if (e.key.length === 1) {
+      e.preventDefault();
+      send({ t: 'text', text: e.key });
+    }
+  });
+
+  document.addEventListener('paste', (e) => {
+    if (isEditable(e.target)) return;
+    const t = (e.clipboardData || window.clipboardData).getData('text');
+    if (!t) return;
+    e.preventDefault();
+    send({ t: 'text', text: t });
+  });
+
+  /* ---------- 在线状态轮询 ---------- */
+  const offlineEl = document.getElementById('offline');
+  const offlineMsg = document.getElementById('offlineMsg');
+  setInterval(() => {
+    fetch('/api/meta').then(r => r.json()).then(m => {
+      const on = m.online !== false;
+      offlineEl.style.display = on ? 'none' : 'flex';
+      if (!on) {
+        dot.className = 'dot err';
+        hint.style.display = 'none';
+        modelEl.textContent = m.model || 'Android 设备';
+        // 服务端会带回原因，比如没装 adb
+        offlineMsg.textContent = m.hint || '请检查 USB 连接 / adb 调试授权，恢复后自动重连';
+      } else if (!ready) {
+        hint.style.display = 'flex';
+      }
+      // 服务端说有流、这边却长时间收不到包：连接已经半死（拔插线、服务重启），
+      // 主动关掉重连，别让画面僵在那儿
+      if (on && m.streaming && Date.now() - lastPacketAt > 5000) {
+        lastPacketAt = Date.now();
+        try { ws && ws.close(); } catch (_) {}
+      }
+    }).catch(() => { offlineEl.style.display = 'flex'; });
+  }, 3000);
+
+  connect();
+  // 编码器起来要 1s 左右，先贴张快照别白屏
+  setTimeout(() => {
+    if (ready) return;
+    const poster = new Image();
+    poster.onload = () => {
+      if (ready) return;
+      mjpeg.src = poster.src;
+      mjpeg.style.display = 'block';
+      hint.style.display = 'none';
+      dot.className = 'dot live';
+    };
+    poster.src = '/frame.jpg?t=' + Date.now();
+  }, 1200);
+
+})();
+</script>
+</body>
+</html>
