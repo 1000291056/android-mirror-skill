@@ -38,11 +38,23 @@ cd android-mirror-skill
 node server.js
 ```
 
-然后浏览器打开 <http://localhost:8765>。
+然后用浏览器打开 <http://localhost:8765>（Chrome / Edge，或者 WorkBuddy 的内置浏览器面板）。
 
 首次启动会把 `scrcpy-server.jar`（717KB，已随仓库附带）推到设备的 `/data/local/tmp/`，约 1 秒；之后按大小校验，不会重复推送。拔插数据线或重新授权后，服务会在 3 秒内自动重连，页面不用刷新。
 
-作为 WorkBuddy skill 使用：把整个目录放到 `~/.workbuddy/skills/` 下即可，其余步骤相同。
+## 在 WorkBuddy 里用
+
+把仓库地址直接发给 WorkBuddy 就行，不用自己 clone：
+
+```
+https://github.com/1000291056/android-mirror-skill
+```
+
+说一句「把这个仓库装成 skill」，它会克隆到 `~/.workbuddy/skills/android-mirror-skill/` 并启用。之后说「投屏」就会触发这个 skill，启动服务、并用**内置浏览器面板**把画面嵌在对话旁边打开 —— 不用切到外部浏览器。
+
+手动装也可以，clone 到上面那个目录，效果一样。
+
+注意面板里是内嵌 webview，`localhost` 可能被解析成 IPv6 的 `::1`；服务已做双栈监听，两种地址都能连。
 
 ## 操作
 

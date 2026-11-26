@@ -76,7 +76,7 @@ cd android-mirror-skill
 node server.js          # macOS / Linux / Windows 命令一致
 ```
 
-服务是常驻进程，要在后台运行（挂到终端里会随会话结束被回收）。启动后浏览器打开 `http://localhost:8765`。
+服务是常驻进程，要在后台运行（挂到终端里会随会话结束被回收）。启动后用浏览器打开 `http://localhost:8765`；在 WorkBuddy 会话里优先用内置浏览器面板打开，画面会嵌在对话旁边而不是弹到外部浏览器。
 
 首次启动会把 `scrcpy-server.jar`（717KB，已随 skill 打包）推到设备，约 1 秒；之后按文件大小校验，不会重复推送。
 
